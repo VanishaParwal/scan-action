@@ -1,0 +1,539 @@
+name: "AccuKnox Scan"
+description: "Consolidated AccuKnox security scanner. Pick any combination of scans via scan_type: sast, sq-sast, iac, dast, secret, sbom, container."
+
+branding:
+  icon: "shield"
+  color: "purple"
+
+inputs:
+  # ------------------------------------------------------------------
+  # Common AccuKnox configuration
+  # ------------------------------------------------------------------
+  scan_type:
+    description: "Comma/space separated list of scans to run: sast, sq-sast, iac, dast, secret, sbom, container"
+    required: true
+  accuknox_endpoint:
+    description: "AccuKnox CSPM panel endpoint URL"
+    required: true
+  accuknox_token:
+    description: "Token for authenticating with the AccuKnox CSPM panel"
+    required: true
+  accuknox_label:
+    description: "Label in AccuKnox SaaS for associating scan results"
+    required: true
+  scanner_version:
+    description: "Version (git tag) of the accuknox-aspm-scanner binary to download"
+    required: false
+    default: "v0.14.6"
+  soft_fail:
+    description: "Do not return an error code if there are failed checks (applies to all scans)"
+    required: false
+    default: "true"
+  upload_results:
+    description: "Upload kept scan results (secret/sbom) as a GitHub artifact"
+    required: false
+    default: "false"
+
+  # ------------------------------------------------------------------
+  # SAST (sast = OpenGrep)
+  # ------------------------------------------------------------------
+  sast_severity:
+    description: "sast: comma-separated severities (MEDIUM, HIGH, CRITICAL)"
+    required: false
+    default: "HIGH"
+  sast_ai_analysis:
+    description: "sast: enable AI analysis"
+    required: false
+    default: "false"
+  anthropic_api_key:
+    description: "sast: Anthropic API key for AI analysis"
+    required: false
+    default: ""
+
+  # ------------------------------------------------------------------
+  # SAST (sq-sast = SonarQube)
+  # ------------------------------------------------------------------
+  sonar_project_key:
+    description: "sq-sast: SonarQube project key (required for sq-sast)"
+    required: false
+    default: ""
+  sonar_org_id:
+    description: "sq-sast: SonarQube organisation ID (cloud only)"
+    required: false
+    default: ""
+  sonar_token:
+    description: "sq-sast: SonarQube authentication token"
+    required: false
+    default: ""
+  sonar_host_url:
+    description: "sq-sast: SonarQube host URL"
+    required: false
+    default: ""
+  skip_sonar_scan:
+    description: "sq-sast: skip the SonarQube scan step (upload existing report only)"
+    required: false
+    default: "false"
+
+  # ------------------------------------------------------------------
+  # IaC inputs
+  # ------------------------------------------------------------------
+  iac_directory:
+    description: "iac: directory with infrastructure code to scan"
+    required: false
+    default: "."
+  iac_file:
+    description: "iac: specific file to scan; cannot be used with iac_directory"
+    required: false
+    default: ""
+  iac_compact:
+    description: "iac: do not display code blocks in output"
+    required: false
+    default: "true"
+  iac_quiet:
+    description: "iac: display only failed checks"
+    required: false
+    default: "true"
+  iac_framework:
+    description: "iac: run only on a specific framework, e.g. Kubernetes or Terraform"
+    required: false
+    default: ""
+
+  # ------------------------------------------------------------------
+  # DAST inputs
+  # ------------------------------------------------------------------
+  dast_target_url:
+    description: "dast: URL of the web application to scan (required for dast)"
+    required: false
+    default: ""
+  dast_scan_type:
+    description: "dast: scan type (baseline or full-scan)"
+    required: false
+    default: "baseline"
+  dast_severity_threshold:
+    description: "dast: minimum severity to fail the scan (LOW, MEDIUM, HIGH)"
+    required: false
+    default: "HIGH"
+
+  # ------------------------------------------------------------------
+  # Secret inputs
+  # ------------------------------------------------------------------
+  secret_results:
+    description: "secret: result types to include (verified, unknown, unverified, filtered_unverified)"
+    required: false
+    default: ""
+  secret_branch:
+    description: "secret: git branch to scan. Use 'all-branches' to scan all branches"
+    required: false
+    default: ""
+  secret_exclude_paths:
+    description: "secret: comma-separated list of paths to exclude from scanning"
+    required: false
+    default: ""
+  secret_additional_arguments:
+    description: "secret: extra arguments to pass to the secret scanning tool"
+    required: false
+    default: ""
+  secret_base_command:
+    description: "secret: override the base command used to run the scan"
+    required: false
+    default: ""
+
+  # ------------------------------------------------------------------
+  # SBOM inputs
+  # ------------------------------------------------------------------
+  sbom_scan_type:
+    description: "sbom: target type, image or path"
+    required: false
+    default: "path"
+  sbom_image_ref:
+    description: "sbom: full registry image reference to scan (required when sbom_scan_type is image)"
+    required: false
+    default: ""
+  sbom_scan_path:
+    description: "sbom: filesystem path to scan (used when sbom_scan_type is path)"
+    required: false
+    default: "."
+  sbom_severity:
+    description: "sbom: comma-separated severities (UNKNOWN, LOW, MEDIUM, HIGH, CRITICAL)"
+    required: false
+    default: "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
+  sbom_project_name:
+    description: "sbom: project name (AccuKnox entity). Required for sbom"
+    required: false
+    default: ""
+
+  # ------------------------------------------------------------------
+  # Container image vulnerability scan inputs
+  # ------------------------------------------------------------------
+  container_image_ref:
+    description: "container: image (built in a previous step) to scan, e.g. my-app:latest (required for container)"
+    required: false
+    default: ""
+  container_severity:
+    description: "container: comma-separated severities (UNKNOWN, LOW, MEDIUM, HIGH, CRITICAL)"
+    required: false
+    default: "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
+
+runs:
+  using: "composite"
+  steps:
+    # ------------------------------------------------------------------
+    # Parse scan_type + install scanner (once)
+    # ------------------------------------------------------------------
+    - name: Setup AccuKnox Scanner
+      id: setup
+      shell: bash
+      env:
+        SCAN_TYPE: ${{ inputs.scan_type }}
+        ACCUKNOX_ENDPOINT: ${{ inputs.accuknox_endpoint }}
+        ACCUKNOX_TOKEN: ${{ inputs.accuknox_token }}
+        ACCUKNOX_LABEL: ${{ inputs.accuknox_label }}
+        SCANNER_VERSION: ${{ inputs.scanner_version }}
+      run: |
+        set -e
+        if [ -z "$ACCUKNOX_ENDPOINT" ] || [ -z "$ACCUKNOX_TOKEN" ] || [ -z "$ACCUKNOX_LABEL" ]; then
+          echo "ERROR: accuknox_endpoint, accuknox_token, and accuknox_label must be set!"
+          exit 1
+        fi
+
+        # Parse scan_type into exact tokens (lowercase, comma/space separated)
+        run_sast=false; run_sqsast=false; run_iac=false
+        run_dast=false; run_secret=false; run_sbom=false; run_container=false
+        NORM=$(echo "$SCAN_TYPE" | tr 'A-Z' 'a-z' | tr ',' ' ')
+        for t in $NORM; do
+          case "$t" in
+            sast)                  run_sast=true ;;
+            sq-sast|sqsast)        run_sqsast=true ;;
+            iac)                   run_iac=true ;;
+            dast)                  run_dast=true ;;
+            secret|secrets)        run_secret=true ;;
+            sbom)                  run_sbom=true ;;
+            container|image)       run_container=true ;;
+            "")                    ;;
+            *) echo "WARNING: unknown scan type '$t' (valid: sast, sq-sast, iac, dast, secret, sbom, container)" ;;
+          esac
+        done
+
+        if [ "$run_sast$run_sqsast$run_iac$run_dast$run_secret$run_sbom$run_container" = "falsefalsefalsefalsefalsefalsefalse" ]; then
+          echo "ERROR: scan_type did not match any known scan. Provide one or more of: sast, sq-sast, iac, dast, secret, sbom, container."
+          exit 1
+        fi
+
+        {
+          echo "run_sast=$run_sast"
+          echo "run_sqsast=$run_sqsast"
+          echo "run_iac=$run_iac"
+          echo "run_dast=$run_dast"
+          echo "run_secret=$run_secret"
+          echo "run_sbom=$run_sbom"
+          echo "run_container=$run_container"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "Downloading AccuKnox ASPM Scanner ($SCANNER_VERSION)..."
+        SCANNER_BIN="$RUNNER_TEMP/accuknox-aspm-scanner"
+        curl -L "https://github.com/accuknox/aspm-scanner-cli/releases/download/${SCANNER_VERSION}/accuknox-aspm-scanner" -o "$SCANNER_BIN"
+        chmod +x "$SCANNER_BIN"
+        echo "ACCUKNOX_SCANNER=$SCANNER_BIN" >> "$GITHUB_ENV"
+        echo "AccuKnox ASPM scanner installed at $SCANNER_BIN"
+
+    # ------------------------------------------------------------------
+    # SAST (OpenGrep)
+    # ------------------------------------------------------------------
+    - name: Run AccuKnox SAST Scan
+      if: ${{ steps.setup.outputs.run_sast == 'true' }}
+      shell: bash
+      env:
+        ACCUKNOX_ENDPOINT: ${{ inputs.accuknox_endpoint }}
+        ACCUKNOX_TOKEN: ${{ inputs.accuknox_token }}
+        ACCUKNOX_LABEL: ${{ inputs.accuknox_label }}
+        SOFT_FAIL: ${{ inputs.soft_fail }}
+        SEVERITY: ${{ inputs.sast_severity }}
+        SAST_AI_ANALYSIS: ${{ inputs.sast_ai_analysis }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
+      run: |
+        set -e
+        echo "Starting AccuKnox SAST (OpenGrep) scan..."
+
+        SOFT_FAIL="${SOFT_FAIL//[$'\t\r\n ']}"
+        SOFT_FAIL_ARG=""
+        [ "$SOFT_FAIL" = "true" ] && SOFT_FAIL_ARG="--softfail"
+
+        SEVERITY="${SEVERITY//[$'\t\r\n ']}"
+        SEVERITY_ARG=""
+        [ -n "$SEVERITY" ] && SEVERITY_ARG="--severity $SEVERITY"
+
+        AI_ARGS=""
+        if [ "$SAST_AI_ANALYSIS" = "true" ]; then
+          AI_ARGS="--ai-analysis"
+          if [ -n "$ANTHROPIC_API_KEY" ]; then
+            AI_ARGS="$AI_ARGS --anthropic-api-key=$ANTHROPIC_API_KEY"
+          else
+            echo "WARNING: AI analysis enabled but anthropic_api_key not provided"
+          fi
+        fi
+
+        "$ACCUKNOX_SCANNER" scan --keep-results $SOFT_FAIL_ARG sast \
+          --command "." \
+          --repo-url "https://github.com/${GITHUB_REPOSITORY}.git" \
+          --commit-sha "${GITHUB_SHA}" \
+          --pipeline-id "${GITHUB_RUN_ID}" \
+          --job-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+          --container-mode \
+          $SEVERITY_ARG \
+          $AI_ARGS
+
+    # ------------------------------------------------------------------
+    # SAST (SonarQube)
+    # ------------------------------------------------------------------
+    - name: Run AccuKnox SQ-SAST Scan
+      if: ${{ steps.setup.outputs.run_sqsast == 'true' }}
+      shell: bash
+      env:
+        ACCUKNOX_ENDPOINT: ${{ inputs.accuknox_endpoint }}
+        ACCUKNOX_TOKEN: ${{ inputs.accuknox_token }}
+        ACCUKNOX_LABEL: ${{ inputs.accuknox_label }}
+        SOFT_FAIL: ${{ inputs.soft_fail }}
+        SONAR_PROJECT_KEY: ${{ inputs.sonar_project_key }}
+        SONAR_ORG_ID: ${{ inputs.sonar_org_id }}
+        SONAR_TOKEN: ${{ inputs.sonar_token }}
+        SONAR_HOST_URL: ${{ inputs.sonar_host_url }}
+        SKIP_SONAR_SCAN: ${{ inputs.skip_sonar_scan }}
+      run: |
+        set -e
+        echo "Starting AccuKnox SQ-SAST (SonarQube) scan..."
+
+        if [ -z "$SONAR_PROJECT_KEY" ] || [ -z "$SONAR_TOKEN" ] || [ -z "$SONAR_HOST_URL" ]; then
+          echo "ERROR: sonar_project_key, sonar_token, and sonar_host_url are required for sq-sast."
+          exit 1
+        fi
+
+        SOFT_FAIL="${SOFT_FAIL//[$'\t\r\n ']}"
+        SOFT_FAIL_ARG=""
+        [ "$SOFT_FAIL" = "true" ] && SOFT_FAIL_ARG="--softfail"
+
+        CMD_ARGS="-Dsonar.projectKey=$SONAR_PROJECT_KEY \
+        -Dsonar.token=$SONAR_TOKEN \
+        -Dsonar.host.url=$SONAR_HOST_URL \
+        -Dsonar.qualitygate.wait=true"
+        [ -n "$SONAR_ORG_ID" ] && CMD_ARGS="$CMD_ARGS -Dsonar.organization=$SONAR_ORG_ID"
+
+        SKIP_FLAG=""
+        [ "$SKIP_SONAR_SCAN" = "true" ] && SKIP_FLAG="--skip-sonar-scan"
+
+        "$ACCUKNOX_SCANNER" scan $SOFT_FAIL_ARG sq-sast $SKIP_FLAG \
+          --command "$CMD_ARGS" \
+          --branch "${GITHUB_REF#refs/heads/}" \
+          --commit-sha "$GITHUB_SHA" \
+          --pipeline-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+          --container-mode
+
+    # ------------------------------------------------------------------
+    # IaC
+    # ------------------------------------------------------------------
+    - name: Run AccuKnox IaC Scan
+      if: ${{ steps.setup.outputs.run_iac == 'true' }}
+      shell: bash
+      env:
+        ACCUKNOX_ENDPOINT: ${{ inputs.accuknox_endpoint }}
+        ACCUKNOX_TOKEN: ${{ inputs.accuknox_token }}
+        ACCUKNOX_LABEL: ${{ inputs.accuknox_label }}
+        SOFT_FAIL: ${{ inputs.soft_fail }}
+        DIRECTORY: ${{ inputs.iac_directory }}
+        FILE: ${{ inputs.iac_file }}
+        COMPACT: ${{ inputs.iac_compact }}
+        QUIET: ${{ inputs.iac_quiet }}
+        FRAMEWORK: ${{ inputs.iac_framework }}
+      run: |
+        set -e
+        echo "Starting AccuKnox IaC scan..."
+
+        SOFT_FAIL="${SOFT_FAIL//[$'\t\r\n ']}"
+        SOFT_FAIL_ARG=""
+        [ "$SOFT_FAIL" = "true" ] && SOFT_FAIL_ARG="--softfail"
+
+        CMD_ARGS=""
+        [ -n "$FILE" ] && CMD_ARGS="$CMD_ARGS --file $FILE"
+        [ -n "$DIRECTORY" ] && CMD_ARGS="$CMD_ARGS --directory $DIRECTORY"
+        [ "$COMPACT" = "true" ] && CMD_ARGS="$CMD_ARGS --compact"
+        [ "$QUIET" = "true" ] && CMD_ARGS="$CMD_ARGS --quiet"
+        [ -n "$FRAMEWORK" ] && CMD_ARGS="$CMD_ARGS --framework $FRAMEWORK"
+
+        echo "$ACCUKNOX_SCANNER scan $SOFT_FAIL_ARG iac --command \"$CMD_ARGS\" --container-mode --repo-url \"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git\" --repo-branch \"${GITHUB_REF#refs/heads/}\""
+        "$ACCUKNOX_SCANNER" scan $SOFT_FAIL_ARG iac --command "$CMD_ARGS" --container-mode --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" --repo-branch "${GITHUB_REF#refs/heads/}"
+
+    # ------------------------------------------------------------------
+    # DAST
+    # ------------------------------------------------------------------
+    - name: Run AccuKnox DAST Scan
+      if: ${{ steps.setup.outputs.run_dast == 'true' }}
+      shell: bash
+      env:
+        ACCUKNOX_ENDPOINT: ${{ inputs.accuknox_endpoint }}
+        ACCUKNOX_TOKEN: ${{ inputs.accuknox_token }}
+        ACCUKNOX_LABEL: ${{ inputs.accuknox_label }}
+        SOFT_FAIL: ${{ inputs.soft_fail }}
+        TARGET_URL: ${{ inputs.dast_target_url }}
+        DAST_SCAN_TYPE: ${{ inputs.dast_scan_type }}
+        SEVERITY_THRESHOLD: ${{ inputs.dast_severity_threshold }}
+      run: |
+        set -e
+        echo "Starting AccuKnox DAST scan..."
+
+        if [ -z "$TARGET_URL" ]; then
+          echo "ERROR: dast_target_url is required for dast."
+          exit 1
+        fi
+
+        mkdir -p /tmp/scan-dir
+        chmod 777 /tmp/scan-dir
+        cd /tmp/scan-dir
+
+        if [ "$DAST_SCAN_TYPE" = "full-scan" ]; then
+          DAST_SCAN_SCRIPT="zap-full-scan.py"
+        else
+          DAST_SCAN_SCRIPT="zap-baseline.py"
+        fi
+
+        SOFT_FAIL="${SOFT_FAIL//[$'\t\r\n ']}"
+        SOFT_FAIL_ARG=""
+        [ "$SOFT_FAIL" = "true" ] && SOFT_FAIL_ARG="--softfail"
+
+        CMD="$DAST_SCAN_SCRIPT -t $TARGET_URL -I"
+
+        echo "$ACCUKNOX_SCANNER scan $SOFT_FAIL_ARG dast --severity-threshold \"$SEVERITY_THRESHOLD\" --command \"$CMD\" --container-mode"
+        "$ACCUKNOX_SCANNER" scan $SOFT_FAIL_ARG dast --severity-threshold "$SEVERITY_THRESHOLD" --command "$CMD" --container-mode
+
+        cd -
+
+    # ------------------------------------------------------------------
+    # Secret
+    # ------------------------------------------------------------------
+    - name: Run AccuKnox Secret Scan
+      if: ${{ steps.setup.outputs.run_secret == 'true' }}
+      shell: bash
+      env:
+        ACCUKNOX_ENDPOINT: ${{ inputs.accuknox_endpoint }}
+        ACCUKNOX_TOKEN: ${{ inputs.accuknox_token }}
+        ACCUKNOX_LABEL: ${{ inputs.accuknox_label }}
+        SOFT_FAIL: ${{ inputs.soft_fail }}
+        RESULTS: ${{ inputs.secret_results }}
+        BRANCH: ${{ inputs.secret_branch }}
+        EXCLUDE_PATHS: ${{ inputs.secret_exclude_paths }}
+        ADDITIONAL_ARGUMENTS: ${{ inputs.secret_additional_arguments }}
+        BASE_COMMAND: ${{ inputs.secret_base_command }}
+      run: |
+        set -e
+        echo "Starting AccuKnox Secret scan..."
+
+        touch ./results.jsonl
+        chmod 666 ./results.jsonl
+
+        SOFT_FAIL="${SOFT_FAIL//[$'\t\r\n ']}"
+        SOFT_FAIL_ARG=""
+        [ "$SOFT_FAIL" = "true" ] && SOFT_FAIL_ARG="--softfail"
+
+        BASE_CMD="git file://."
+        [ -n "$BASE_COMMAND" ] && BASE_CMD="$BASE_COMMAND"
+
+        ARGS=""
+        [ -n "$RESULTS" ] && ARGS="$ARGS --results $RESULTS"
+        [ -n "$BRANCH" ] && ARGS="$ARGS --branch $BRANCH"
+        [ -n "$EXCLUDE_PATHS" ] && ARGS="$ARGS --exclude-paths $EXCLUDE_PATHS"
+        [ -n "$ADDITIONAL_ARGUMENTS" ] && ARGS="$ARGS $ADDITIONAL_ARGUMENTS"
+
+        echo "$ACCUKNOX_SCANNER scan --keep-results $SOFT_FAIL_ARG secret --command \"$BASE_CMD $ARGS\" --container-mode"
+        "$ACCUKNOX_SCANNER" scan --keep-results $SOFT_FAIL_ARG secret --command "$BASE_CMD $ARGS" --container-mode
+
+    # ------------------------------------------------------------------
+    # SBOM
+    # ------------------------------------------------------------------
+    - name: Run AccuKnox SBOM Scan
+      if: ${{ steps.setup.outputs.run_sbom == 'true' }}
+      shell: bash
+      env:
+        ACCUKNOX_ENDPOINT: ${{ inputs.accuknox_endpoint }}
+        ACCUKNOX_TOKEN: ${{ inputs.accuknox_token }}
+        ACCUKNOX_LABEL: ${{ inputs.accuknox_label }}
+        SOFT_FAIL: ${{ inputs.soft_fail }}
+        SCAN_TYPE: ${{ inputs.sbom_scan_type }}
+        IMAGE_REF: ${{ inputs.sbom_image_ref }}
+        SCAN_PATH: ${{ inputs.sbom_scan_path }}
+        SEVERITY: ${{ inputs.sbom_severity }}
+        PROJECT_NAME: ${{ inputs.sbom_project_name }}
+      run: |
+        set -e
+        echo "Starting AccuKnox SBOM scan..."
+
+        SOFT_FAIL="${SOFT_FAIL//[$'\t\r\n ']}"
+        SCAN_TYPE="${SCAN_TYPE//[$'\t\r\n ']}"
+        SOFT_FAIL_ARG=""
+        [ "$SOFT_FAIL" = "true" ] && SOFT_FAIL_ARG="--softfail"
+
+        if [ -z "$PROJECT_NAME" ]; then
+          echo "ERROR: sbom_project_name is required for sbom."
+          exit 1
+        fi
+
+        if [ "$SCAN_TYPE" = "image" ]; then
+          if [ -z "$IMAGE_REF" ]; then
+            echo "ERROR: sbom_image_ref is required when sbom_scan_type is image."
+            exit 1
+          fi
+          CMD="image ${IMAGE_REF}"
+          [ -n "$SEVERITY" ] && CMD="$CMD --severity $SEVERITY"
+        elif [ "$SCAN_TYPE" = "path" ]; then
+          CMD="fs ${SCAN_PATH}"
+        else
+          echo "ERROR: Invalid sbom_scan_type: $SCAN_TYPE. Expected image or path."
+          exit 1
+        fi
+
+        echo "$ACCUKNOX_SCANNER scan $SOFT_FAIL_ARG --keep-results --project-name \"$PROJECT_NAME\" container --command \"$CMD\" --generate-sbom --container-mode"
+        "$ACCUKNOX_SCANNER" scan $SOFT_FAIL_ARG --keep-results --project-name "$PROJECT_NAME" container --command "$CMD" --generate-sbom --container-mode
+
+        [ -f results.json ] && cp results.json results-sbom.json || true
+
+    # ------------------------------------------------------------------
+    # Container image vulnerability scan
+    # ------------------------------------------------------------------
+    - name: Run AccuKnox Container Image Scan
+      if: ${{ steps.setup.outputs.run_container == 'true' }}
+      shell: bash
+      env:
+        ACCUKNOX_ENDPOINT: ${{ inputs.accuknox_endpoint }}
+        ACCUKNOX_TOKEN: ${{ inputs.accuknox_token }}
+        ACCUKNOX_LABEL: ${{ inputs.accuknox_label }}
+        SOFT_FAIL: ${{ inputs.soft_fail }}
+        IMAGE_REF: ${{ inputs.container_image_ref }}
+        SEVERITY: ${{ inputs.container_severity }}
+      run: |
+        set -e
+        echo "Starting AccuKnox Container Image scan..."
+
+        if [ -z "$IMAGE_REF" ]; then
+          echo "ERROR: container_image_ref is required for container."
+          exit 1
+        fi
+
+        SOFT_FAIL="${SOFT_FAIL//[$'\t\r\n ']}"
+        SOFT_FAIL_ARG=""
+        [ "$SOFT_FAIL" = "true" ] && SOFT_FAIL_ARG="--softfail"
+
+        SEVERITY="${SEVERITY//[$'\t\r\n ']}"
+        CMD="image ${IMAGE_REF}"
+        [ -n "$SEVERITY" ] && CMD="$CMD --severity $SEVERITY"
+
+        echo "$ACCUKNOX_SCANNER scan $SOFT_FAIL_ARG container --command \"$CMD\" --container-mode"
+        "$ACCUKNOX_SCANNER" scan $SOFT_FAIL_ARG container --command "$CMD" --container-mode
+
+    # ------------------------------------------------------------------
+    # Upload SBOM artifact (path or image)
+    # ------------------------------------------------------------------
+    - name: Upload AccuKnox SBOM artifact
+      if: ${{ inputs.upload_results == 'true' && steps.setup.outputs.run_sbom == 'true' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: accuknox-sbom-results
+        path: results-sbom.json
+        if-no-files-found: warn
+        retention-days: 30
